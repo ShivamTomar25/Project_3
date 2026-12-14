@@ -179,7 +179,7 @@ async def upload_classroom_video(file: UploadFile=File(...), x_upload_token: str
         existing=storage.list_objects('rag-academy/classroom')
         if any(x.get('name') for x in existing):
             raise HTTPException(409,detail={'code':'video_already_exists','message':'A classroom video is already saved. Contact the site administrator to change it.'})
-        storage.upload(f'rag-academy/classroom/masterclass.{ext}',data,file.content_type)
+        storage.upload(f'rag-academy/classroom/masterclass.{ext}',data,file.content_type,timeout_seconds=180)
         return {'saved':True,'name':file.filename or f'masterclass.{ext}','storage':'cloud'}
     except storage.StorageError as exc:
         logger.warning('Supabase classroom video upload failed: %s',exc)

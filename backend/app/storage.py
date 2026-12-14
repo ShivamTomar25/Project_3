@@ -20,7 +20,7 @@ def configured() -> bool:
     return bool(settings.supabase_url and settings.supabase_secret_key and settings.supabase_storage_bucket)
 
 
-def _request(method: str, path: str, *, body: Optional[bytes] = None, headers: Optional[dict] = None):
+def _request(method: str, path: str, *, body: Optional[bytes] = None, headers: Optional[dict] = None, timeout_seconds: Optional[int] = None):
     if not configured():
         raise StorageError('Supabase Storage is not configured.')
     url = settings.supabase_url.rstrip('/') + '/storage/v1/' + path.lstrip('/')
@@ -31,7 +31,7 @@ def _request(method: str, path: str, *, body: Optional[bytes] = None, headers: O
     }
     req = Request(url, data=body, headers=request_headers, method=method)
     try:
-        with urlopen(req, timeout=settings.request_timeout_seconds) as response:
+        with urlopen(req, timeout=timeout_seconds or settings.request_timeout_seconds) as response:
             return response.status, response.read(), dict(response.headers)
     except HTTPError as exc:
         if exc.code == 404:
@@ -45,14 +45,14 @@ def _request(method: str, path: str, *, body: Optional[bytes] = None, headers: O
         raise StorageError(f'Supabase Storage request failed ({detail}).') from exc
 
 
-def upload(path: str, data: bytes, content_type: str, *, upsert: bool = False):
+def upload(path: str, data: bytes, content_type: str, *, upsert: bool = False, timeout_seconds: Optional[int] = None):
     bucket = quote(settings.supabase_storage_bucket, safe='')
     object_path = quote(path, safe='/')
     _request('POST', f'object/{bucket}/{object_path}', body=data, headers={
         'Content-Type': content_type,
         'x-upsert': 'true' if upsert else 'false',
         'cache-control': '31536000',
-    })
+    }, timeout_seconds=timeout_seconds)
 
 
 def download(path: str) -> bytes:
