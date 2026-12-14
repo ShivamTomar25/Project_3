@@ -36,8 +36,10 @@ def _request(method: str, path: str, *, body: Optional[bytes] = None, headers: O
     except HTTPError as exc:
         if exc.code == 404:
             raise StorageNotFound('Supabase Storage object was not found.') from exc
-        detail = exc.code
-        raise StorageError(f'Supabase Storage request failed ({detail}).') from exc
+        try: detail = exc.read().decode('utf-8',errors='replace')[:300]
+        except Exception: detail = ''
+        suffix = f': {detail}' if detail else ''
+        raise StorageError(f'Supabase Storage request failed ({exc.code}){suffix}.') from exc
     except (URLError, TimeoutError) as exc:
         detail = getattr(exc, 'code', 'network error')
         raise StorageError(f'Supabase Storage request failed ({detail}).') from exc
@@ -85,7 +87,6 @@ def list_objects(prefix: str) -> list[dict]:
 
 def delete(path: str):
     bucket = quote(settings.supabase_storage_bucket, safe='')
-    object_path = quote(path, safe='/')
-    _request('POST', f'object/delete/{bucket}',
+    _request('DELETE', f'object/{bucket}',
              body=json.dumps({'prefixes': [path]}).encode(),
              headers={'Content-Type': 'application/json'})

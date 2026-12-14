@@ -182,6 +182,7 @@ async def upload_classroom_video(file: UploadFile=File(...), x_upload_token: str
         storage.upload(f'rag-academy/classroom/masterclass.{ext}',data,file.content_type)
         return {'saved':True,'name':file.filename or f'masterclass.{ext}','storage':'cloud'}
     except storage.StorageError as exc:
+        logger.warning('Supabase classroom video upload failed: %s',exc)
         raise HTTPException(503,detail={'code':'storage_unavailable','message':'Persistent Supabase Storage is temporarily unavailable.'}) from exc
 
 @app.post('/api/chunks',response_model=ChunkResponse)
@@ -227,12 +228,14 @@ async def ingest(file: UploadFile=File(...),session_id: str=''):
             except storage.StorageError as exc:
                 try: storage.delete(pdf_path)
                 except storage.StorageError: pass
+                logger.warning('Supabase PDF or index upload failed: %s',exc)
                 raise HTTPException(503,detail={'code':'storage_unavailable','message':'Could not save the PDF and search index to Supabase Storage.'}) from exc
             return {'document_id':document_id,'filename':filename,'pages':len(reader.pages),'chunks':len(chunks),'expires_at':expires,'ocr_supported':False}
         collection=ensure_collection(session_id)
         storage_path=storage_pdf_path(skey,document_id)
         try: storage.upload(storage_path,data,'application/pdf')
         except storage.StorageError as exc:
+            logger.warning('Supabase PDF upload failed: %s',exc)
             raise HTTPException(503,detail={'code':'storage_unavailable','message':'Persistent PDF storage is temporarily unavailable.'}) from exc
         points=[models.PointStruct(id=item['id'],vector=vector,payload={'document_id':document_id,'filename':filename,'page':item['page'],'page_count':len(reader.pages),'text':item['text'],'expires_at':expires,'storage_path':durable_storage_path}) for item,vector in zip(chunks,vectors)]
         qdrant.upsert(collection,points=points,wait=True)
