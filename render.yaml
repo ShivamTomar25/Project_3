@@ -15,11 +15,9 @@ services:
         value: /tmp/rag-academy
       - key: STORAGE_REQUIRED
         value: "true"
+      - key: VECTOR_BACKEND
+        value: supabase_storage
       - key: ALLOWED_ORIGINS
-        sync: false
-      - key: QDRANT_URL
-        sync: false
-      - key: QDRANT_API_KEY
         sync: false
       - key: SUPABASE_URL
         sync: false

@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from collections import defaultdict, deque
 from pathlib import Path
-import asyncio, io, logging, os, re, time, uuid
+import asyncio, io, json, logging, os, re, time, uuid
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Header
 from fastapi.middleware.cors import CORSMiddleware
@@ -36,7 +36,7 @@ def saved_local_video():
 async def cleanup_expired_documents():
     while True:
         await asyncio.sleep(900)
-        if not configured(): continue
+        if not configured() or uses_storage_index(): continue
         try:
             now=datetime.now(timezone.utc)
             for collection in qdrant.get_collections().collections:
@@ -68,7 +68,46 @@ def embedding_model_name(): return settings.local_embedding_model if settings.em
 def session_key(session_id: str) -> str:
     try: return sha256(str(uuid.UUID(session_id)).encode()).hexdigest()[:28]
     except (ValueError, AttributeError): raise HTTPException(422,detail={'code':'invalid_session','message':'Session ID must be a UUID.'})
+def uses_storage_index() -> bool: return settings.vector_backend.lower() in {'supabase','supabase_storage','storage'}
 def collection_for(session_id: str) -> str: return 'study_'+session_key(session_id)
+def storage_index_path(skey: str, document_id: str) -> str: return f'rag-academy/study/{skey}/{document_id}.index.json'
+def storage_pdf_path(skey: str, document_id: str) -> str: return f'rag-academy/study/{skey}/{document_id}.pdf'
+def load_storage_document(skey: str, document_id: str):
+    try: raw=storage.download(storage_index_path(skey,document_id))
+    except storage.StorageNotFound: return None
+    try: return json.loads(raw)
+    except (ValueError,TypeError) as exc: raise HTTPException(502,detail={'code':'index_corrupt','message':'The saved PDF index could not be read.'}) from exc
+def list_storage_documents(skey: str):
+    prefix=f'rag-academy/study/{skey}'
+    entries=storage.list_objects(prefix)
+    documents=[]
+    for entry in entries:
+        name=entry.get('name')
+        if not name: continue
+        path=name if name.startswith(prefix+'/') else prefix+'/'+name
+        if not path.endswith('.index.json'): continue
+        try: record=json.loads(storage.download(path))
+        except storage.StorageNotFound: continue
+        except (ValueError,TypeError) as exc: raise HTTPException(502,detail={'code':'index_corrupt','message':'A saved PDF index could not be read.'}) from exc
+        if payload_is_unexpired(record): documents.append(record)
+    return documents
+def vector_cosine(left: list[float], right: list[float]) -> float:
+    dot=sum(a*b for a,b in zip(left,right)); norm_left=sum(a*a for a in left)**0.5; norm_right=sum(b*b for b in right)**0.5
+    return dot/(norm_left*norm_right) if norm_left and norm_right else 0.0
+def retrieve_storage_passages(skey: str, query_vector: list[float], document_ids: list[str], top_k: int):
+    docs=list_storage_documents(skey)
+    if document_ids:
+        allowed=set(document_ids)
+        docs=[doc for doc in docs if doc.get('document_id') in allowed]
+    ranked=[]
+    for doc in docs:
+        for passage in doc.get('passages',[]):
+            vector=passage.get('vector')
+            if not vector: continue
+            ranked.append({'document_id':doc['document_id'],'filename':doc['filename'],'page':passage['page'],'text':passage['text'],'score':vector_cosine(query_vector,vector)})
+    ranked.sort(key=lambda item:item['score'],reverse=True)
+    for i,item in enumerate(ranked[:top_k]): item['id']=f'S{i+1}'
+    return ranked[:top_k]
 def payload_is_unexpired(payload: dict) -> bool:
     expires_at=payload.get('expires_at')
     if not expires_at: return False
@@ -106,6 +145,8 @@ async def api_key_guard(request: Request, call_next):
 @app.get('/health')
 async def health():
     if not configured(): return {'status':'ok','mode':'limited-demo','provider_configured':False}
+    if uses_storage_index():
+        return {'status':'ok','mode':'live-rag' if storage.configured() else 'storage-not-configured','provider_configured':True}
     try: qdrant.get_collections(); return {'status':'ok','mode':'live-rag','provider_configured':True}
     except Exception: return {'status':'ok','mode':'provider-configured-qdrant-offline','provider_configured':True}
 
@@ -215,11 +256,23 @@ async def ingest(file: UploadFile=File(...),session_id: str=''):
     try:
         vectors=[]
         for start in range(0,len(chunks),64): vectors.extend(embed([x['text'] for x in chunks[start:start+64]]))
-        collection=ensure_collection(session_id)
-        storage_path=f'rag-academy/study/{skey}/{document_id}.pdf'
-        durable_storage_path=''
         if settings.storage_required and not storage.configured():
             raise HTTPException(503,detail={'code':'storage_not_configured','message':'Persistent Supabase Storage is required but is not configured.'})
+        if uses_storage_index():
+            if not storage.configured(): raise HTTPException(503,detail={'code':'storage_not_configured','message':'Supabase Storage is required for persistent PDF indexing.'})
+            pdf_path=storage_pdf_path(skey,document_id); index_path=storage_index_path(skey,document_id)
+            record={'document_id':document_id,'filename':filename,'pages':len(reader.pages),'chunks':len(chunks),'created_at':datetime.now(timezone.utc).isoformat(),'expires_at':expires,'passages':[{'id':item['id'],'text':item['text'],'page':item['page'],'vector':vector} for item,vector in zip(chunks,vectors)]}
+            try:
+                storage.upload(pdf_path,data,'application/pdf')
+                storage.upload(index_path,json.dumps(record,separators=(',',':')).encode(),'application/json')
+            except storage.StorageError as exc:
+                try: storage.delete(pdf_path)
+                except storage.StorageError: pass
+                raise HTTPException(503,detail={'code':'storage_unavailable','message':'Could not save the PDF and search index to Supabase Storage.'}) from exc
+            return {'document_id':document_id,'filename':filename,'pages':len(reader.pages),'chunks':len(chunks),'expires_at':expires,'ocr_supported':False}
+        collection=ensure_collection(session_id)
+        storage_path=storage_pdf_path(skey,document_id)
+        durable_storage_path=''
         if storage.configured():
             try:
                 storage.upload(storage_path,data,'application/pdf')
@@ -238,8 +291,14 @@ async def ingest(file: UploadFile=File(...),session_id: str=''):
 
 @app.get('/api/documents')
 async def list_documents(session_id: str=''):
-    session_key(session_id)
+    skey=session_key(session_id)
     if not configured(): return {'documents':[],'mode':'limited-demo'}
+    if uses_storage_index():
+        try:
+            docs=list_storage_documents(skey)
+            return {'documents':[{'document_id':d['document_id'],'filename':d['filename'],'pages':d['pages'],'chunks':len(d.get('passages',[]))} for d in docs],'mode':'live-rag'}
+        except storage.StorageError as exc:
+            raise HTTPException(503,detail={'code':'storage_unavailable','message':'Could not load the saved PDF index from Supabase Storage.'}) from exc
     name=collection_for(session_id)
     if not qdrant.collection_exists(name): return {'documents':[],'mode':'live-rag'}
     points,_=qdrant.scroll(name,limit=1000,with_payload=True,with_vectors=False); now=datetime.now(timezone.utc); found={}
@@ -258,6 +317,12 @@ async def delete_document(document_id: str,session_id: str=''):
     skey=session_key(session_id); rate_check(session_id)
     try: doc_id=str(uuid.UUID(document_id))
     except ValueError: raise HTTPException(422,detail={'code':'invalid_document','message':'Document ID must be a UUID.'})
+    if uses_storage_index():
+        for object_path in (storage_index_path(skey,doc_id),storage_pdf_path(skey,doc_id)):
+            try: storage.delete(object_path)
+            except storage.StorageNotFound: pass
+            except storage.StorageError as exc: raise HTTPException(503,detail={'code':'storage_unavailable','message':'Could not delete the saved PDF from Supabase Storage.'}) from exc
+        return {'deleted':True,'document_id':doc_id}
     name=collection_for(session_id)
     if configured() and qdrant.collection_exists(name): qdrant.delete(name,points_selector=models.FilterSelector(filter=models.Filter(must=[models.FieldCondition(key='document_id',match=models.MatchValue(value=doc_id))])),wait=True)
     (document_root/skey/(doc_id+'.pdf')).unlink(missing_ok=True)
@@ -271,6 +336,12 @@ async def get_document_file(document_id: str,session_id: str=''):
     key=session_key(session_id)
     try: name=str(uuid.UUID(document_id))+'.pdf'
     except ValueError: raise HTTPException(422,detail={'code':'invalid_document','message':'Document ID must be a UUID.'})
+    if uses_storage_index():
+        try: record=load_storage_document(key,name[:-4])
+        except storage.StorageError as exc: raise HTTPException(503,detail={'code':'storage_unavailable','message':'Could not load the saved PDF index.'}) from exc
+        if not record or not payload_is_unexpired(record): raise HTTPException(404,detail={'code':'document_not_found','message':'This PDF is unavailable or has expired.'})
+        try: return RedirectResponse(storage.sign_download(storage_pdf_path(key,name[:-4]),expires=3600))
+        except storage.StorageError as exc: raise HTTPException(404,detail={'code':'document_not_found','message':'The saved PDF could not be loaded.'}) from exc
     path=document_root/key/name
     collection=collection_for(session_id)
     if configured() and qdrant.collection_exists(collection):
@@ -288,24 +359,27 @@ async def get_document_file(document_id: str,session_id: str=''):
 
 @app.post('/api/chat')
 async def chat(body: ChatRequest):
-    session_key(body.session_id); rate_check(body.session_id)
-    if not configured(): raise HTTPException(503,detail={'code':'provider_not_configured','message':'Live answers need OpenAI-compatible embeddings and generation plus Qdrant. Configure credentials in backend/.env.'})
+    skey=session_key(body.session_id); rate_check(body.session_id)
+    if not configured(): raise HTTPException(503,detail={'code':'provider_not_configured','message':'Live answers need a configured chat provider and embedding model.'})
     collection=collection_for(body.session_id)
-    if not qdrant.collection_exists(collection): return {'answer':'Upload a text-based PDF first. I do not have source material to answer from yet.','sources':[],'retrieved_chunks':[],'prompt':None,'latency_ms':0,'usage':None,'abstained':True}
+    if not uses_storage_index() and not qdrant.collection_exists(collection): return {'answer':'Upload a text-based PDF first. I do not have source material to answer from yet.','sources':[],'retrieved_chunks':[],'prompt':None,'latency_ms':0,'usage':None,'abstained':True}
     start=time.perf_counter()
     try:
         vector=embed([body.question])[0]
-        conditions=[]
+        selected=[]
         if body.document_ids:
             try: selected=[str(uuid.UUID(x)) for x in body.document_ids]
             except ValueError: raise HTTPException(422,detail={'code':'invalid_document','message':'Selected document IDs must be UUIDs.'})
-            conditions.append(models.FieldCondition(key='document_id',match=models.MatchAny(any=selected)))
-        hits=qdrant.search(collection,query_vector=vector,limit=body.top_k,with_payload=True,query_filter=models.Filter(must=conditions) if conditions else None)
-        hits=[h for h in hits if h.payload and payload_is_unexpired(h.payload)]
-        if body.document_ids:
-            allowed_ids=set(selected)
-            hits=[h for h in hits if h.payload.get('document_id') in allowed_ids]
-        retrieved=[{'id':f'S{i+1}','document_id':h.payload.get('document_id'),'filename':h.payload.get('filename'),'page':h.payload.get('page'),'text':h.payload.get('text'),'score':h.score} for i,h in enumerate(hits) if h.payload]
+        if uses_storage_index():
+            if not storage.configured(): raise HTTPException(503,detail={'code':'storage_not_configured','message':'Supabase Storage is required for this deployment.'})
+            try: retrieved=retrieve_storage_passages(skey,vector,selected,body.top_k)
+            except storage.StorageError as exc: raise HTTPException(503,detail={'code':'storage_unavailable','message':'Could not search saved PDF indexes in Supabase Storage.'}) from exc
+        else:
+            conditions=[]
+            if selected: conditions.append(models.FieldCondition(key='document_id',match=models.MatchAny(any=selected)))
+            hits=qdrant.search(collection,query_vector=vector,limit=body.top_k,with_payload=True,query_filter=models.Filter(must=conditions) if conditions else None)
+            hits=[h for h in hits if h.payload and payload_is_unexpired(h.payload)]
+            retrieved=[{'id':f'S{i+1}','document_id':h.payload.get('document_id'),'filename':h.payload.get('filename'),'page':h.payload.get('page'),'text':h.payload.get('text'),'score':h.score} for i,h in enumerate(hits) if h.payload]
         if not retrieved or retrieved[0]['score']<settings.retrieval_score_threshold:
             return {'answer':'I could not find enough relevant evidence in your selected documents to answer reliably. Try rephrasing or adding a source that covers the topic.','sources':[],'retrieved_chunks':retrieved,'prompt':None,'latency_ms':round((time.perf_counter()-start)*1000),'usage':None,'abstained':True}
         prompt=grounded_prompt(body.question,retrieved)
@@ -325,18 +399,25 @@ async def chat(body: ChatRequest):
 
 @app.post('/api/study-tools')
 async def study_tools(body: StudyToolRequest):
-    session_key(body.session_id); rate_check(body.session_id)
+    skey=session_key(body.session_id); rate_check(body.session_id)
     if not configured(): raise HTTPException(503,detail={'code':'provider_not_configured','message':'Study tools require the configured embedding and language-model provider.'})
     try: doc_id=str(uuid.UUID(body.document_id))
     except ValueError: raise HTTPException(422,detail={'code':'invalid_document','message':'Document ID must be a UUID.'})
     collection=collection_for(body.session_id)
-    if not qdrant.collection_exists(collection): raise HTTPException(404,detail={'code':'document_not_found','message':'No indexed source is available in this session.'})
-    filt=models.Filter(must=[models.FieldCondition(key='document_id',match=models.MatchValue(value=doc_id))])
-    rows=[]; offset=None
-    while True:
-        points,offset=qdrant.scroll(collection,scroll_filter=filt,limit=500,offset=offset,with_payload=True,with_vectors=False)
-        rows.extend(p.payload for p in points if p.payload and payload_is_unexpired(p.payload))
-        if len(rows)>settings.max_study_tool_chunks: raise HTTPException(413,detail={'code':'study_tool_size_limit','message':f'This document has more than {settings.max_study_tool_chunks} indexed passages. Use a shorter PDF or select a chapter-sized document to keep generation cost bounded.'})
+    if uses_storage_index():
+        try: record=load_storage_document(skey,doc_id)
+        except storage.StorageError as exc: raise HTTPException(503,detail={'code':'storage_unavailable','message':'Could not load the saved PDF index from Supabase Storage.'}) from exc
+        if not record or not payload_is_unexpired(record): raise HTTPException(404,detail={'code':'document_not_found','message':'No indexed source is available in this session.'})
+        rows=[{'page':p.get('page'),'text':p.get('text')} for p in record.get('passages',[])]
+    else:
+        if not qdrant.collection_exists(collection): raise HTTPException(404,detail={'code':'document_not_found','message':'No indexed source is available in this session.'})
+        filt=models.Filter(must=[models.FieldCondition(key='document_id',match=models.MatchValue(value=doc_id))])
+        rows=[]; offset=None
+        while True:
+            points,offset=qdrant.scroll(collection,scroll_filter=filt,limit=500,offset=offset,with_payload=True,with_vectors=False)
+            rows.extend(p.payload for p in points if p.payload and payload_is_unexpired(p.payload))
+            if len(rows)>settings.max_study_tool_chunks: raise HTTPException(413,detail={'code':'study_tool_size_limit','message':f'This document has more than {settings.max_study_tool_chunks} indexed passages. Use a shorter PDF or select a chapter-sized document to keep generation cost bounded.'})
+            if offset is None: break
     if not rows: raise HTTPException(404,detail={'code':'document_not_found','message':'No unexpired passages were found for this source.'})
     rows.sort(key=lambda p:(p.get('page',0),p.get('text','')))
     started=time.perf_counter(); total_tokens=0

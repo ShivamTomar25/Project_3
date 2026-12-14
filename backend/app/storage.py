@@ -12,6 +12,10 @@ class StorageError(RuntimeError):
     pass
 
 
+class StorageNotFound(StorageError):
+    pass
+
+
 def configured() -> bool:
     return bool(settings.supabase_url and settings.supabase_secret_key and settings.supabase_storage_bucket)
 
@@ -29,19 +33,31 @@ def _request(method: str, path: str, *, body: Optional[bytes] = None, headers: O
     try:
         with urlopen(req, timeout=settings.request_timeout_seconds) as response:
             return response.status, response.read(), dict(response.headers)
-    except (HTTPError, URLError, TimeoutError) as exc:
+    except HTTPError as exc:
+        if exc.code == 404:
+            raise StorageNotFound('Supabase Storage object was not found.') from exc
+        detail = exc.code
+        raise StorageError(f'Supabase Storage request failed ({detail}).') from exc
+    except (URLError, TimeoutError) as exc:
         detail = getattr(exc, 'code', 'network error')
         raise StorageError(f'Supabase Storage request failed ({detail}).') from exc
 
 
-def upload(path: str, data: bytes, content_type: str):
+def upload(path: str, data: bytes, content_type: str, *, upsert: bool = False):
     bucket = quote(settings.supabase_storage_bucket, safe='')
     object_path = quote(path, safe='/')
     _request('POST', f'object/{bucket}/{object_path}', body=data, headers={
         'Content-Type': content_type,
-        'x-upsert': 'false',
+        'x-upsert': 'true' if upsert else 'false',
         'cache-control': '31536000',
     })
+
+
+def download(path: str) -> bytes:
+    bucket = quote(settings.supabase_storage_bucket, safe='')
+    object_path = quote(path, safe='/')
+    _, raw, _ = _request('GET', f'object/{bucket}/{object_path}')
+    return raw
 
 
 def sign_download(path: str, expires: int = 3600) -> str:

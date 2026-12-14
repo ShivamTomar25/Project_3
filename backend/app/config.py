@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     supabase_storage_bucket: str = ''
     classroom_upload_token: str = ''
     storage_required: bool = False
+    vector_backend: str = 'qdrant'
     embedding_provider: str = 'openai'
     local_embedding_model: str = 'BAAI/bge-small-en-v1.5'
     chat_model: str = 'gpt-4o-mini'
