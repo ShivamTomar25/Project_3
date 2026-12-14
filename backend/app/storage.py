@@ -20,10 +20,19 @@ def configured() -> bool:
     return bool(settings.supabase_url and settings.supabase_secret_key and settings.supabase_storage_bucket)
 
 
+def _base_url() -> str:
+    value = settings.supabase_url.strip()
+    if value.startswith('//'):
+        value = 'https:' + value
+    elif not value.lower().startswith(('http://', 'https://')):
+        value = 'https://' + value
+    return value.rstrip('/')
+
+
 def _request(method: str, path: str, *, body: Optional[bytes] = None, headers: Optional[dict] = None, timeout_seconds: Optional[int] = None):
     if not configured():
         raise StorageError('Supabase Storage is not configured.')
-    url = settings.supabase_url.rstrip('/') + '/storage/v1/' + path.lstrip('/')
+    url = _base_url() + '/storage/v1/' + path.lstrip('/')
     request_headers = {
         'apikey': settings.supabase_secret_key,
         'Authorization': 'Bearer ' + settings.supabase_secret_key,
@@ -73,7 +82,7 @@ def sign_download(path: str, expires: int = 3600) -> str:
     if not signed:
         raise StorageError('Supabase did not return a signed download URL.')
     if signed.startswith('/'):
-        return settings.supabase_url.rstrip('/') + '/storage/v1' + signed
+        return _base_url() + '/storage/v1' + signed
     return signed
 
 
