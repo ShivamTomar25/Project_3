@@ -3,12 +3,11 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from collections import defaultdict, deque
-from pathlib import Path
 import asyncio, io, json, logging, os, re, time, uuid
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request, Header
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from qdrant_client import QdrantClient, models
 from openai import OpenAI
 
@@ -22,16 +21,8 @@ provider_key=settings.groq_api_key or settings.openai_api_key
 provider_url='https://api.groq.com/openai/v1' if settings.groq_api_key else settings.openai_base_url
 llm = OpenAI(api_key=provider_key, base_url=provider_url, timeout=settings.request_timeout_seconds) if provider_key else None
 limits = defaultdict(deque)
-document_root=Path(os.getenv('DATA_DIR', str(Path(__file__).resolve().parents[1]/'data')))/'rag-academy-sessions'
-classroom_root=Path(os.getenv('DATA_DIR', str(Path(__file__).resolve().parents[1]/'data')))/'rag-academy-classroom'
 logger=logging.getLogger('rag_academy')
 embedding_model=None
-
-def saved_local_video():
-    for extension in ('mp4','webm','mov','mkv'):
-        candidate=classroom_root/f'masterclass.{extension}'
-        if candidate.is_file(): return candidate
-    return None
 
 async def cleanup_expired_documents():
     while True:
@@ -47,7 +38,6 @@ async def cleanup_expired_documents():
                     expired={p.payload.get('document_id') for p in points if p.payload and p.payload.get('expires_at') and datetime.fromisoformat(p.payload['expires_at'])<now}
                     for doc_id in expired:
                         qdrant.delete(collection.name,points_selector=models.FilterSelector(filter=models.Filter(must=[models.FieldCondition(key='document_id',match=models.MatchValue(value=doc_id))])),wait=True)
-                        (document_root/collection.name.removeprefix('study_')/(str(doc_id)+'.pdf')).unlink(missing_ok=True)
                     if offset is None: break
         except Exception:
             logger.exception('Expired document cleanup failed')
@@ -152,33 +142,18 @@ async def health():
 
 @app.get('/api/classroom/video')
 async def classroom_video():
-    if settings.storage_required and not storage.configured():
+    if not storage.configured():
         raise HTTPException(503,detail={'code':'storage_not_configured','message':'Persistent Supabase Storage is required but is not configured.'})
-    if storage.configured():
-        try:
-            objects=storage.list_objects('rag-academy/classroom')
-            video=next((x for x in objects if x.get('name')),None)
-            if video:
-                name=video['name']
-                path=name if name.startswith('rag-academy/classroom/') else 'rag-academy/classroom/'+name
-                return {'video':{'name':path.rsplit('/',1)[-1],'url':f'/api/classroom/video/file?path={path}','storage':'cloud'}}
-        except storage.StorageError:
-            if settings.storage_required:
-                raise HTTPException(503,detail={'code':'storage_unavailable','message':'Persistent video storage is temporarily unavailable.'})
-            logger.warning('Supabase Storage is unreachable; checking the persistent local media disk.')
-    local_video=saved_local_video()
-    if local_video:
-        return {'video':{'name':local_video.name,'url':f'/api/classroom/video/local/{local_video.name}','storage':'local-disk'}}
-    return {'video':None}
-
-@app.get('/api/classroom/video/local/{filename}')
-async def classroom_video_local(filename: str):
-    if filename not in {'masterclass.mp4','masterclass.webm','masterclass.mov','masterclass.mkv'}:
-        raise HTTPException(404,detail={'code':'video_not_found','message':'The saved video was not found.'})
-    path=classroom_root/filename
-    if not path.is_file(): raise HTTPException(404,detail={'code':'video_not_found','message':'The saved video was not found.'})
-    content_type={'mp4':'video/mp4','webm':'video/webm','mov':'video/quicktime','mkv':'video/x-matroska'}[filename.rsplit('.',1)[-1]]
-    return FileResponse(path,media_type=content_type,filename=filename)
+    try:
+        objects=storage.list_objects('rag-academy/classroom')
+        video=next((x for x in objects if x.get('name')),None)
+        if video:
+            name=video['name']
+            path=name if name.startswith('rag-academy/classroom/') else 'rag-academy/classroom/'+name
+            return {'video':{'name':path.rsplit('/',1)[-1],'url':f'/api/classroom/video/file?path={path}','storage':'cloud'}}
+        return {'video':None}
+    except storage.StorageError as exc:
+        raise HTTPException(503,detail={'code':'storage_unavailable','message':'Could not check the classroom video in Supabase Storage.'}) from exc
 
 @app.get('/api/classroom/video/file')
 async def classroom_video_file(path: str):
@@ -186,44 +161,28 @@ async def classroom_video_file(path: str):
         raise HTTPException(404,detail={'code':'video_not_found','message':'The saved video was not found.'})
     try: return RedirectResponse(storage.sign_download(path, expires=3600))
     except storage.StorageError as exc:
-        local_video=saved_local_video()
-        if local_video and local_video.name==path.rsplit('/',1)[-1]:
-            return await classroom_video_local(local_video.name)
         raise HTTPException(502,detail={'code':'video_storage_unavailable','message':'The saved cloud video could not be reached. Check the Supabase project URL and network connection.'}) from exc
 
 @app.post('/api/classroom/video')
 async def upload_classroom_video(file: UploadFile=File(...), x_upload_token: str=Header(default='')):
     if not settings.classroom_upload_token:
         raise HTTPException(503,detail={'code':'upload_not_configured','message':'Set CLASSROOM_UPLOAD_TOKEN on the server before the first upload.'})
-    if settings.storage_required and not storage.configured():
+    if not storage.configured():
         raise HTTPException(503,detail={'code':'storage_not_configured','message':'Persistent Supabase Storage is required but is not configured.'})
     if x_upload_token != settings.classroom_upload_token:
         raise HTTPException(401,detail={'code':'unauthorized','message':'Invalid one-time upload token.'})
     ext={'video/mp4':'mp4','video/webm':'webm','video/quicktime':'mov','video/x-matroska':'mkv'}.get(file.content_type or '')
     if not ext: raise HTTPException(415,detail={'code':'unsupported_type','message':'Use an MP4, WebM, MOV, or MKV video.'})
-    data=await file.read(1024*1024*1024+1)
-    if len(data)>1024*1024*1024: raise HTTPException(413,detail={'code':'file_too_large','message':'The video exceeds the 1 GB limit.'})
-    local_video=saved_local_video()
-    if local_video:
-        raise HTTPException(409,detail={'code':'video_already_exists','message':'A classroom video is already saved. Contact the site administrator to change it.'})
-    if storage.configured():
-        try:
-            existing=storage.list_objects('rag-academy/classroom')
-            if any(x.get('name') for x in existing):
-                raise HTTPException(409,detail={'code':'video_already_exists','message':'A classroom video is already saved. Contact the site administrator to change it.'})
-            path=f'rag-academy/classroom/masterclass.{ext}'
-            storage.upload(path,data,file.content_type)
-            return {'saved':True,'name':file.filename or f'masterclass.{ext}','storage':'cloud'}
-        except storage.StorageError:
-            if settings.storage_required:
-                raise HTTPException(503,detail={'code':'storage_unavailable','message':'Persistent video storage is temporarily unavailable.'})
-            logger.warning('Supabase Storage is unreachable; saving the classroom video to the persistent local media disk.')
+    data=await file.read(50*1024*1024+1)
+    if len(data)>50*1024*1024: raise HTTPException(413,detail={'code':'file_too_large','message':'The video exceeds the 50 MB limit for this Supabase Free project.'})
     try:
-        classroom_root.mkdir(parents=True,exist_ok=True)
-        (classroom_root/f'masterclass.{ext}').write_bytes(data)
-        return {'saved':True,'name':file.filename or f'masterclass.{ext}','storage':'local-disk'}
-    except OSError as exc:
-        raise HTTPException(507,detail={'code':'video_save_failed','message':'Could not save the video to local persistent storage.'}) from exc
+        existing=storage.list_objects('rag-academy/classroom')
+        if any(x.get('name') for x in existing):
+            raise HTTPException(409,detail={'code':'video_already_exists','message':'A classroom video is already saved. Contact the site administrator to change it.'})
+        storage.upload(f'rag-academy/classroom/masterclass.{ext}',data,file.content_type)
+        return {'saved':True,'name':file.filename or f'masterclass.{ext}','storage':'cloud'}
+    except storage.StorageError as exc:
+        raise HTTPException(503,detail={'code':'storage_unavailable','message':'Persistent Supabase Storage is temporarily unavailable.'}) from exc
 
 @app.post('/api/chunks',response_model=ChunkResponse)
 async def chunks(request: ChunkRequest):
@@ -241,7 +200,7 @@ async def embedding_similarity(body: EmbeddingCompareRequest):
 @app.post('/api/documents')
 async def ingest(file: UploadFile=File(...),session_id: str=''):
     skey=session_key(session_id); rate_check(session_id)
-    if not configured(): raise HTTPException(503,detail={'code':'provider_not_configured','message':'PDF indexing requires a configured Groq or OpenAI chat provider and a running Qdrant service.'})
+    if not configured(): raise HTTPException(503,detail={'code':'provider_not_configured','message':'PDF indexing requires a configured Groq or OpenAI chat provider.'})
     if file.content_type!='application/pdf' and not (file.filename or '').lower().endswith('.pdf'): raise HTTPException(415,detail={'code':'unsupported_type','message':'Study AI accepts PDF documents only.'})
     data=await file.read(settings.max_upload_mb*1024*1024+1)
     if len(data)>settings.max_upload_mb*1024*1024: raise HTTPException(413,detail={'code':'file_too_large','message':f'PDF exceeds the {settings.max_upload_mb} MB limit.'})
@@ -256,7 +215,7 @@ async def ingest(file: UploadFile=File(...),session_id: str=''):
     try:
         vectors=[]
         for start in range(0,len(chunks),64): vectors.extend(embed([x['text'] for x in chunks[start:start+64]]))
-        if settings.storage_required and not storage.configured():
+        if not storage.configured():
             raise HTTPException(503,detail={'code':'storage_not_configured','message':'Persistent Supabase Storage is required but is not configured.'})
         if uses_storage_index():
             if not storage.configured(): raise HTTPException(503,detail={'code':'storage_not_configured','message':'Supabase Storage is required for persistent PDF indexing.'})
@@ -272,17 +231,9 @@ async def ingest(file: UploadFile=File(...),session_id: str=''):
             return {'document_id':document_id,'filename':filename,'pages':len(reader.pages),'chunks':len(chunks),'expires_at':expires,'ocr_supported':False}
         collection=ensure_collection(session_id)
         storage_path=storage_pdf_path(skey,document_id)
-        durable_storage_path=''
-        if storage.configured():
-            try:
-                storage.upload(storage_path,data,'application/pdf')
-                durable_storage_path=storage_path
-            except storage.StorageError:
-                if settings.storage_required:
-                    raise HTTPException(503,detail={'code':'storage_unavailable','message':'Persistent PDF storage is temporarily unavailable.'})
-                logger.warning('Supabase Storage is unreachable; saving the PDF to the persistent local data disk.')
-        if not durable_storage_path:
-            path=document_root/skey/(document_id+'.pdf'); path.parent.mkdir(parents=True,exist_ok=True); path.write_bytes(data)
+        try: storage.upload(storage_path,data,'application/pdf')
+        except storage.StorageError as exc:
+            raise HTTPException(503,detail={'code':'storage_unavailable','message':'Persistent PDF storage is temporarily unavailable.'}) from exc
         points=[models.PointStruct(id=item['id'],vector=vector,payload={'document_id':document_id,'filename':filename,'page':item['page'],'page_count':len(reader.pages),'text':item['text'],'expires_at':expires,'storage_path':durable_storage_path}) for item,vector in zip(chunks,vectors)]
         qdrant.upsert(collection,points=points,wait=True)
     except HTTPException: raise
@@ -309,7 +260,6 @@ async def list_documents(session_id: str=''):
         d=found.setdefault(p.get('document_id'),{'document_id':p.get('document_id'),'filename':p.get('filename'),'pages':p.get('page_count'),'chunks':0}); d['chunks']+=1
     for doc_id in expired:
         if doc_id: qdrant.delete(name,points_selector=models.FilterSelector(filter=models.Filter(must=[models.FieldCondition(key='document_id',match=models.MatchValue(value=doc_id))])),wait=True)
-        (document_root/session_key(session_id)/(str(doc_id)+'.pdf')).unlink(missing_ok=True)
     return {'documents':list(found.values()),'mode':'live-rag'}
 
 @app.delete('/api/documents/{document_id}')
@@ -325,10 +275,9 @@ async def delete_document(document_id: str,session_id: str=''):
         return {'deleted':True,'document_id':doc_id}
     name=collection_for(session_id)
     if configured() and qdrant.collection_exists(name): qdrant.delete(name,points_selector=models.FilterSelector(filter=models.Filter(must=[models.FieldCondition(key='document_id',match=models.MatchValue(value=doc_id))])),wait=True)
-    (document_root/skey/(doc_id+'.pdf')).unlink(missing_ok=True)
-    if storage.configured():
-        try: storage.delete(f'rag-academy/study/{skey}/{doc_id}.pdf')
-        except storage.StorageError: logger.exception('PDF deletion from Supabase Storage failed')
+    try: storage.delete(f'rag-academy/study/{skey}/{doc_id}.pdf')
+    except storage.StorageNotFound: pass
+    except storage.StorageError as exc: raise HTTPException(503,detail={'code':'storage_unavailable','message':'Could not delete the saved PDF from Supabase Storage.'}) from exc
     return {'deleted':True,'document_id':doc_id}
 
 @app.get('/api/documents/{document_id}/file')
@@ -342,20 +291,17 @@ async def get_document_file(document_id: str,session_id: str=''):
         if not record or not payload_is_unexpired(record): raise HTTPException(404,detail={'code':'document_not_found','message':'This PDF is unavailable or has expired.'})
         try: return RedirectResponse(storage.sign_download(storage_pdf_path(key,name[:-4]),expires=3600))
         except storage.StorageError as exc: raise HTTPException(404,detail={'code':'document_not_found','message':'The saved PDF could not be loaded.'}) from exc
-    path=document_root/key/name
     collection=collection_for(session_id)
     if configured() and qdrant.collection_exists(collection):
         points,_=qdrant.scroll(collection,scroll_filter=models.Filter(must=[models.FieldCondition(key='document_id',match=models.MatchValue(value=name[:-4]))]),limit=1,with_payload=True,with_vectors=False)
         if not points or datetime.fromisoformat(points[0].payload['expires_at'])<datetime.now(timezone.utc):
             qdrant.delete(collection,points_selector=models.FilterSelector(filter=models.Filter(must=[models.FieldCondition(key='document_id',match=models.MatchValue(value=name[:-4]))])),wait=True)
-            path.unlink(missing_ok=True)
             raise HTTPException(404,detail={'code':'document_expired','message':'This PDF has expired. Upload it again to continue.'})
         storage_path=(points[0].payload or {}).get('storage_path')
-        if storage_path and storage.configured():
+        if storage_path:
             try: return RedirectResponse(storage.sign_download(storage_path, expires=3600))
             except storage.StorageError as exc: raise HTTPException(404,detail={'code':'document_not_found','message':'The saved PDF could not be loaded.'}) from exc
-    if not path.is_file(): raise HTTPException(404,detail={'code':'document_not_found','message':'PDF unavailable in this session; it may have expired or been deleted.'})
-    return FileResponse(path,media_type='application/pdf',filename=name)
+    raise HTTPException(404,detail={'code':'document_not_found','message':'The saved PDF is unavailable in Supabase Storage.'})
 
 @app.post('/api/chat')
 async def chat(body: ChatRequest):
