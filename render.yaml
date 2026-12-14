@@ -1,0 +1,47 @@
+services:
+  - type: web
+    name: rag-academy-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DEBUG
+        value: "false"
+      - key: DATA_DIR
+        value: /tmp/rag-academy
+      - key: STORAGE_REQUIRED
+        value: "true"
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: QDRANT_URL
+        sync: false
+      - key: QDRANT_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SECRET_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: EMBEDDING_PROVIDER
+        value: huggingface_local
+      - key: LOCAL_EMBEDDING_MODEL
+        value: BAAI/bge-small-en-v1.5
+      - key: EMBEDDING_DIMENSIONS
+        value: "384"
+      - key: SESSION_TTL_HOURS
+        value: "87600"
+      - key: MAX_UPLOAD_MB
+        value: "20"
+      - key: MAX_PDF_PAGES
+        value: "500"
+      - key: CLASSROOM_UPLOAD_TOKEN
+        sync: false
