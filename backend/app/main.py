@@ -153,6 +153,7 @@ async def classroom_video():
             return {'video':{'name':path.rsplit('/',1)[-1],'url':f'/api/classroom/video/file?path={path}','storage':'cloud'}}
         return {'video':None}
     except storage.StorageError as exc:
+        logger.warning('Supabase classroom video listing failed: %s',exc)
         raise HTTPException(503,detail={'code':'storage_unavailable','message':'Could not check the classroom video in Supabase Storage.'}) from exc
 
 @app.get('/api/classroom/video/file')
@@ -252,6 +253,7 @@ async def list_documents(session_id: str=''):
             docs=list_storage_documents(skey)
             return {'documents':[{'document_id':d['document_id'],'filename':d['filename'],'pages':d['pages'],'chunks':len(d.get('passages',[]))} for d in docs],'mode':'live-rag'}
         except storage.StorageError as exc:
+            logger.warning('Supabase PDF index listing failed: %s',exc)
             raise HTTPException(503,detail={'code':'storage_unavailable','message':'Could not load the saved PDF index from Supabase Storage.'}) from exc
     name=collection_for(session_id)
     if not qdrant.collection_exists(name): return {'documents':[],'mode':'live-rag'}
