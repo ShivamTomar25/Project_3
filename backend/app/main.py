@@ -390,4 +390,6 @@ async def study_tools(body: StudyToolRequest):
 async def evaluate(): return {'status':'not_run','dataset_size':0,'metrics':None,'message':'Run the evaluation harness after configuring provider-backed evaluation.'}
 
 @app.exception_handler(Exception)
-async def unexpected_error(request: Request,exc: Exception): return JSONResponse(status_code=500,content={'error':{'code':'internal_error','message':'An unexpected server error occurred.'}})
+async def unexpected_error(request: Request,exc: Exception):
+    logger.exception('Unhandled API error for %s %s',request.method,request.url.path)
+    return JSONResponse(status_code=500,content={'error':{'code':'internal_error','message':'An unexpected server error occurred.'}})
